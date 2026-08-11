@@ -114,6 +114,18 @@ interface RemoteEvent {
   supportedAvailabilities?: EventAvailability[];
 }
 
+interface RemoteSnapshotDiagnostics {
+  acceptedEventCount: number;
+  identityFilteredCount: number;
+  invalidEventCount: number;
+  isComplete: boolean;
+  listedEventCount: number;
+}
+
+interface RemoteEventList extends Array<RemoteEvent> {
+  snapshotDiagnostics?: RemoteSnapshotDiagnostics;
+}
+
 type SyncOperation =
   | { type: "add"; event: MaterializedSyncableEvent; staleMappingId?: string }
   | { type: "remove"; uid: string; deleteId: string; startTime: Date }
@@ -221,6 +233,8 @@ export type {
   DeleteResult,
   SyncResult,
   RemoteEvent,
+  RemoteEventList,
+  RemoteSnapshotDiagnostics,
   SyncOperation,
   ListRemoteEventsOptions,
   BroadcastSyncStatus,

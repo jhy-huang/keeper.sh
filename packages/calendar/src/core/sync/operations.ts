@@ -2,6 +2,7 @@ import type { EventMapping } from "../events/mappings";
 import type {
   MaterializedSyncableEvent,
   RemoteEvent,
+  RemoteSnapshotDiagnostics,
   SyncOperation,
 } from "../types";
 import {
@@ -69,7 +70,7 @@ const createStaleReasonCounts = (): StaleReasonCounts => ({
   remoteTimeChanged: 0,
 });
 
-const getMappingSyncEventId = (mapping: EventMapping): string =>
+const getMappingSyncEventId = (mapping: EventMapping): string | null =>
   mapping.syncEventId ?? mapping.eventStateId;
 
 const compareMappingSlots = (first: EventMapping, second: EventMapping): number =>
@@ -92,7 +93,11 @@ const pairReidentifiedMaterializedOccurrences = (
   existingMappings: EventMapping[],
 ): OccurrenceReassignment[] => {
   const localEventIds = new Set(localEvents.map((event) => event.id));
-  const mappedEventIds = new Set(existingMappings.map((mapping) => getMappingSyncEventId(mapping)));
+  const mappedEventIds = new Set(
+    existingMappings
+      .map((mapping) => getMappingSyncEventId(mapping))
+      .filter((eventId): eventId is string => eventId !== null),
+  );
   const newEventsByOwner = new Map<string, MaterializedSyncableEvent[]>();
   const missingMappingsByOwner = new Map<string, EventMapping[]>();
 
@@ -106,7 +111,11 @@ const pairReidentifiedMaterializedOccurrences = (
   }
 
   for (const mapping of existingMappings) {
-    if (localEventIds.has(getMappingSyncEventId(mapping))) {
+    if (mapping.eventStateId === null) {
+      continue;
+    }
+    const syncEventId = getMappingSyncEventId(mapping);
+    if (syncEventId !== null && localEventIds.has(syncEventId)) {
       continue;
     }
     const mappings = missingMappingsByOwner.get(mapping.eventStateId) ?? [];
@@ -206,6 +215,30 @@ const matchRemoteEventsToMappings = (
   return matches;
 };
 
+const getMissingMappedRemoteIdentityCount = (
+  mappings: EventMapping[],
+  remoteEvents: RemoteEvent[],
+  timeBoundary?: RemoveOperationTimeBoundary,
+): number => {
+  let mappingsInAutomaticListing = mappings.filter((mapping) => mapping.eventStateId !== null);
+  if (timeBoundary) {
+    mappingsInAutomaticListing = mappings.filter(
+      (mapping) => mapping.eventStateId !== null
+        && mapping.endTime >= timeBoundary.syncWindowStart,
+    );
+  }
+  return mappingsInAutomaticListing.length
+    - matchRemoteEventsToMappings(mappingsInAutomaticListing, remoteEvents).size;
+};
+
+const shouldGuardDestructiveOperations = (
+  mappings: EventMapping[],
+  remoteEvents: RemoteEvent[],
+  snapshotDiagnostics?: RemoteSnapshotDiagnostics,
+  timeBoundary?: RemoveOperationTimeBoundary,
+): boolean => snapshotDiagnostics?.isComplete === false
+  || getMissingMappedRemoteIdentityCount(mappings, remoteEvents, timeBoundary) > 0;
+
 const getRemoteStateChanges = (
   mapping: EventMapping,
   localEvent: MaterializedSyncableEvent,
@@ -253,12 +286,14 @@ const identifyStaleMappings = (
 
   for (const mapping of mappings) {
     const syncEventId = getMappingSyncEventId(mapping);
-    const localEventExists = localEventIds.has(syncEventId);
+    const localEventExists = syncEventId !== null && localEventIds.has(syncEventId);
     const remoteEvent = remoteEventsByMappingId.get(mapping.id);
     if (localEventExists && !remoteEvent) {
       staleReasonCounts.remoteMissing += 1;
       staleMappingIds.push(mapping.id);
-      staleMappedEventIds.add(syncEventId);
+      if (syncEventId !== null) {
+        staleMappedEventIds.add(syncEventId);
+      }
       staleRemoteMappings.push(mapping);
       continue;
     }
@@ -267,7 +302,10 @@ const identifyStaleMappings = (
       continue;
     }
 
-    const localEvent = localEventsById.get(syncEventId);
+    let localEvent: MaterializedSyncableEvent | null = null;
+    if (syncEventId !== null) {
+      localEvent = localEventsById.get(syncEventId);
+    }
     if (!localEvent) {
       continue;
     }
@@ -293,7 +331,9 @@ const identifyStaleMappings = (
         staleReasonCounts.remoteTimeChanged += 1;
       }
       staleMappingIds.push(mapping.id);
-      staleMappedEventIds.add(syncEventId);
+      if (syncEventId !== null) {
+        staleMappedEventIds.add(syncEventId);
+      }
       staleRemoteMappings.push(mapping);
     }
   }
@@ -315,7 +355,7 @@ const buildAddOperations = (
   const mappingsBySyncEventId = new Map<string, EventMapping>();
   for (const mapping of existingMappings) {
     const syncEventId = getMappingSyncEventId(mapping);
-    if (!mappingsBySyncEventId.has(syncEventId)) {
+    if (syncEventId !== null && !mappingsBySyncEventId.has(syncEventId)) {
       mappingsBySyncEventId.set(syncEventId, mapping);
     }
   }
@@ -351,7 +391,11 @@ const buildReplacementOperations = (
 ): SyncOperation[] => {
   const operations: SyncOperation[] = [];
   for (const mapping of mappings) {
-    const event = localEventsById.get(getMappingSyncEventId(mapping));
+    const syncEventId = getMappingSyncEventId(mapping);
+    let event: MaterializedSyncableEvent | null = null;
+    if (syncEventId !== null) {
+      event = localEventsById.get(syncEventId);
+    }
     if (!event) {
       continue;
     }
@@ -404,15 +448,15 @@ const buildRemoveOperations = (
   for (const mapping of existingMappings) {
     const remoteIdentity = `${mapping.destinationEventUid}\u0000${mapping.deleteIdentifier}`;
     if (
-      mapping.endTime < timeBoundary.syncWindowStart
+      mapping.eventStateId !== null
+      && mapping.endTime < timeBoundary.syncWindowStart
       && !remoteIdentities.has(remoteIdentity)
       && mapping.deleteIdentifier !== mapping.destinationEventUid
     ) {
       continue;
     }
-    if (
-      !localEventIds.has(getMappingSyncEventId(mapping))
-    ) {
+    const syncEventId = getMappingSyncEventId(mapping);
+    if (syncEventId === null || !localEventIds.has(syncEventId)) {
       operations.push({
         deleteId: mapping.deleteIdentifier,
         startTime: mapping.startTime,
@@ -446,17 +490,43 @@ const computeSyncOperations = (
   localEvents: MaterializedSyncableEvent[],
   existingMappings: EventMapping[],
   remoteEvents: RemoteEvent[],
-  timeBoundary: RemoveOperationTimeBoundary = getDefaultTimeBoundary(),
+  timeBoundary?: RemoveOperationTimeBoundary,
+  _snapshotDiagnostics?: RemoteSnapshotDiagnostics,
 ): ComputeSyncOperationsResult => {
+  // Current provider list responses do not carry identity-specific deletion tombstones.
+  // Missing mapped identities are therefore ambiguous even when parser diagnostics report a complete list.
+  if (shouldGuardDestructiveOperations(
+    existingMappings,
+    remoteEvents,
+    _snapshotDiagnostics,
+    timeBoundary,
+  )) {
+    return {
+      mappingUpdates: [],
+      mappingIdsToPrune: [],
+      operations: [],
+      staleMappingIds: [],
+      staleReasonCounts: createStaleReasonCounts(),
+    };
+  }
+
+  const resolvedTimeBoundary = timeBoundary ?? getDefaultTimeBoundary();
   const localEventIds = new Set(localEvents.map((event) => event.id));
   const localEventsById = new Map(localEvents.map((event) => [event.id, event]));
   const remoteEventsByMappingId = matchRemoteEventsToMappings(existingMappings, remoteEvents);
   const mappingIdsToPrune = existingMappings.flatMap((mapping) => {
-    if (localEventIds.has(getMappingSyncEventId(mapping))) {
+    const syncEventId = getMappingSyncEventId(mapping);
+    if (syncEventId !== null && localEventIds.has(syncEventId)) {
       return [];
     }
     const remoteExists = remoteEventsByMappingId.has(mapping.id);
-    if (mapping.endTime < timeBoundary.syncWindowStart && !remoteExists) {
+    // A retained delete mapping is explicit source deletion evidence.
+    // It remains recoverable until a successful destination delete flush.
+    if (
+      mapping.eventStateId !== null
+      && mapping.endTime < resolvedTimeBoundary.syncWindowStart
+      && !remoteExists
+    ) {
       return [mapping.id];
     }
     return [];
@@ -514,7 +584,11 @@ const computeSyncOperations = (
   const mappingUpdatesById = new Map<string, MappingUpdate>();
   for (const mapping of standardMappings) {
     const remoteEvent = remoteEventsByMappingId.get(mapping.id);
-    const localEvent = localEventsById.get(getMappingSyncEventId(mapping));
+    const syncEventId = getMappingSyncEventId(mapping);
+    let localEvent: MaterializedSyncableEvent | null = null;
+    if (syncEventId !== null) {
+      localEvent = localEventsById.get(syncEventId);
+    }
     if (
       !staleMappingIdSet.has(mapping.id)
       && localEvent
@@ -567,7 +641,7 @@ const computeSyncOperations = (
     remoteEvents,
     localEventIds,
     mappedRemoteIdentities,
-    timeBoundary,
+    resolvedTimeBoundary,
   );
 
   return {
@@ -596,9 +670,11 @@ export {
   buildRemoveOperationsForMappings,
   buildReplacementOperations,
   computeSyncOperations,
+  getMissingMappedRemoteIdentityCount,
   identifyStaleMappings,
   matchRemoteEventsToMappings,
   pairReidentifiedMaterializedOccurrences,
+  shouldGuardDestructiveOperations,
 };
 export type {
   ComputeSyncOperationsResult,

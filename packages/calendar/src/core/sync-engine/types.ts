@@ -3,13 +3,13 @@ import type {
   ListRemoteEventsOptions,
   MaterializedSyncableEvent,
   PushResult,
-  RemoteEvent,
+  RemoteEventList,
 } from "../types";
 
 interface CalendarSyncProvider {
   pushEvents: (events: MaterializedSyncableEvent[]) => Promise<PushResult[]>;
   deleteEvents: (eventIds: string[]) => Promise<DeleteResult[]>;
-  listRemoteEvents: (options: ListRemoteEventsOptions) => Promise<RemoteEvent[]>;
+  listRemoteEvents: (options: ListRemoteEventsOptions) => Promise<RemoteEventList>;
 }
 
 interface PendingInsert {

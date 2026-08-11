@@ -6,8 +6,9 @@ const DEFAULT_COUNT = 0;
 
 interface EventMapping {
   id: string;
-  eventStateId: string;
-  syncEventId?: string;
+  /** Null only after the source event was explicitly deleted. */
+  eventStateId: string | null;
+  syncEventId?: string | null;
   calendarId: string;
   destinationEventUid: string;
   deleteIdentifier: string;
@@ -35,11 +36,17 @@ const getEventMappingsForDestination = async (
     .from(eventMappingsTable)
     .where(eq(eventMappingsTable.calendarId, calendarId));
 
-  return mappings.map((mapping) => ({
-    ...mapping,
-    deleteIdentifier: mapping.deleteIdentifier ?? mapping.destinationEventUid,
-    syncEventId: mapping.syncEventId ?? mapping.eventStateId,
-  }));
+  return mappings.map((mapping) => {
+    const syncEventId = mapping.syncEventId ?? mapping.eventStateId;
+    if (syncEventId === null) {
+      throw new Error(`Event mapping ${mapping.id} has no retained source identity`);
+    }
+    return {
+      ...mapping,
+      deleteIdentifier: mapping.deleteIdentifier ?? mapping.destinationEventUid,
+      syncEventId,
+    };
+  });
 };
 
 const createEventMapping = async (

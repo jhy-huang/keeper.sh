@@ -3,6 +3,7 @@ import type {
   MaterializedSyncableEvent,
   PushResult,
   RemoteEvent,
+  RemoteSnapshotDiagnostics,
   SyncOperation,
   SyncResult,
 } from "../types";
@@ -10,7 +11,11 @@ import type { EventMapping } from "../events/mappings";
 import { getDatabaseErrorDetails } from "@keeper.sh/database";
 import type { SyncProgressUpdate } from "../sync/types";
 import { createSyncEventContentHash } from "../events/content-hash";
-import { computeSyncOperations } from "../sync/operations";
+import {
+  computeSyncOperations,
+  getMissingMappedRemoteIdentityCount,
+  shouldGuardDestructiveOperations,
+} from "../sync/operations";
 import type { RemoveOperationTimeBoundary, StaleReasonCounts } from "../sync/operations";
 import type { CalendarSyncProvider, PendingChanges } from "./types";
 
@@ -481,6 +486,7 @@ interface SyncCalendarOptions {
     localEvents: MaterializedSyncableEvent[];
     existingMappings: EventMapping[];
     remoteEvents: RemoteEvent[];
+    remoteSnapshotDiagnostics?: RemoteSnapshotDiagnostics;
   }>;
   isCurrent: () => Promise<boolean>;
   isInvalidated?: () => Promise<boolean>;
@@ -539,6 +545,23 @@ const appendStaleReasonFields = (
   }
 };
 
+const appendRemoteSnapshotFields = (
+  event: Record<string, unknown>,
+  diagnostics?: RemoteSnapshotDiagnostics,
+): void => {
+  event["remote_snapshot.completeness"] = "complete";
+  if (!diagnostics) {
+    return;
+  }
+  if (!diagnostics.isComplete) {
+    event["remote_snapshot.completeness"] = "partial";
+  }
+  event["remote_snapshot.listed_event_count"] = diagnostics.listedEventCount;
+  event["remote_snapshot.accepted_event_count"] = diagnostics.acceptedEventCount;
+  event["remote_snapshot.identity_filtered_count"] = diagnostics.identityFilteredCount;
+  event["remote_snapshot.invalid_event_count"] = diagnostics.invalidEventCount;
+};
+
 const syncCalendar = async (options: SyncCalendarOptions): Promise<SyncCalendarResult> => {
   const {
     userId,
@@ -586,11 +609,38 @@ const syncCalendar = async (options: SyncCalendarOptions): Promise<SyncCalendarR
     wideEvent["local_events.count"] = state.localEvents.length;
     wideEvent["existing_mappings.count"] = state.existingMappings.length;
     wideEvent["remote_events.count"] = state.remoteEvents.length;
+    const snapshotDiagnostics = state.remoteSnapshotDiagnostics;
+    appendRemoteSnapshotFields(wideEvent, snapshotDiagnostics);
 
     const stillCurrent = await isCurrent();
     if (!stillCurrent) {
       wideEvent["outcome"] = "superseded";
       wideEvent["flushed"] = false;
+      return EMPTY_RESULT;
+    }
+
+    if (shouldGuardDestructiveOperations(
+      state.existingMappings,
+      state.remoteEvents,
+      snapshotDiagnostics,
+      timeBoundary,
+    )) {
+      wideEvent["snapshot.missing_mapped_identity_count"] = getMissingMappedRemoteIdentityCount(
+        state.existingMappings,
+        state.remoteEvents,
+        timeBoundary,
+      );
+      wideEvent["snapshot.ambiguous"] = true;
+      wideEvent["snapshot.incomplete"] = true;
+      wideEvent["outcome"] = "incomplete";
+      wideEvent["flushed"] = false;
+      wideEvent["operations.add_count"] = 0;
+      wideEvent["operations.remove_count"] = 0;
+      wideEvent["operations.total"] = 0;
+      wideEvent["events.added"] = 0;
+      wideEvent["events.add_failed"] = 0;
+      wideEvent["events.removed"] = 0;
+      wideEvent["events.remove_failed"] = 0;
       return EMPTY_RESULT;
     }
 
@@ -606,6 +656,7 @@ const syncCalendar = async (options: SyncCalendarOptions): Promise<SyncCalendarR
       state.existingMappings,
       state.remoteEvents,
       timeBoundary,
+      snapshotDiagnostics,
     );
 
     const addCount = operations.filter((op) => op.type === "add" || op.type === "replace").length;

@@ -8,6 +8,7 @@ import type {
   MaterializedSyncableEvent,
   PushResult,
   RemoteEvent,
+  RemoteEventList,
 } from "../../../core/types";
 import { googleApiErrorSchema, googleEventListSchema } from "@keeper.sh/data-schemas";
 import { HTTP_STATUS, PROVIDER_PUSH_REQUEST_TIMEOUT_MS } from "@keeper.sh/constants";
@@ -45,6 +46,9 @@ class GoogleCalendarApiError extends Error {
 }
 
 const isDirectEventId = (identifier: string): boolean => !identifier.includes("@");
+
+// Destination reconciliation needs only these fields to identify Keeper events and compare editable content.
+const GOOGLE_RECONCILIATION_FIELDS = "nextPageToken,items(id,iCalUID,start(date,dateTime),end(date,dateTime),transparency,description,location,summary)";
 
 const extractBatchErrorMessage = (body: unknown, fallbackStatus: number): string => {
   const fallback = `Batch sub-request failed with status ${fallbackStatus}`;
@@ -358,7 +362,10 @@ const createGoogleSyncProvider = (config: GoogleSyncProviderConfig) => {
     options: ListRemoteEventsOptions,
     pageToken: string | null,
   ): Promise<{
+    identityFilteredCount: number;
+    invalidEventCount: number;
     items: RemoteEvent[];
+    listedEventCount: number;
     nextPageToken: string | null;
   }> => {
     if (config.rateLimiter) {
@@ -371,6 +378,7 @@ const createGoogleSyncProvider = (config: GoogleSyncProviderConfig) => {
     );
     url.searchParams.set("maxResults", String(GOOGLE_CALENDAR_MAX_RESULTS));
     url.searchParams.set("timeMin", options.timeMin.toISOString());
+    url.searchParams.set("fields", GOOGLE_RECONCILIATION_FIELDS);
     if (pageToken) {
       url.searchParams.set("pageToken", pageToken);
     }
@@ -393,14 +401,22 @@ const createGoogleSyncProvider = (config: GoogleSyncProviderConfig) => {
     const body = await response.json();
     const data = googleEventListSchema.assert(body);
 
+    const rawItems = data.items ?? [];
+    let identityFilteredCount = 0;
+    let invalidEventCount = 0;
     const items: RemoteEvent[] = [];
-    for (const event of data.items ?? []) {
-      if (!event.iCalUID || !isKeeperEvent(event.iCalUID)) {
+    for (const event of rawItems) {
+      if (!event.iCalUID) {
+        identityFilteredCount += 1;
+        continue;
+      }
+      if (!isKeeperEvent(event.iCalUID)) {
         continue;
       }
       const startTime = parseEventTime(event.start);
       const endTime = parseEventTime(event.end);
       if (!startTime || !endTime) {
+        invalidEventCount += 1;
         continue;
       }
       let availability: MaterializedSyncableEvent["availability"] = "busy";
@@ -427,19 +443,34 @@ const createGoogleSyncProvider = (config: GoogleSyncProviderConfig) => {
       });
     }
 
-    return { items, nextPageToken: data.nextPageToken ?? null };
+    return {
+      identityFilteredCount,
+      invalidEventCount,
+      items,
+      listedEventCount: rawItems.length,
+      nextPageToken: data.nextPageToken ?? null,
+    };
   };
 
   const listRemoteEvents = async (
     options: ListRemoteEventsOptions,
-  ): Promise<RemoteEvent[]> => {
+  ): Promise<RemoteEventList> => {
     await refreshIfNeeded();
-    const remoteEvents: RemoteEvent[] = [];
+    const remoteEvents: RemoteEventList = [];
+    let identityFilteredCount = 0;
+    let invalidEventCount = 0;
+    let listedEventCount = 0;
     let pageToken: string | null = null;
 
     do {
       const currentPageToken: string | null = pageToken;
-      const page: { items: RemoteEvent[]; nextPageToken: string | null } = await withBackoff(
+      const page: {
+        identityFilteredCount: number;
+        invalidEventCount: number;
+        items: RemoteEvent[];
+        listedEventCount: number;
+        nextPageToken: string | null;
+      } = await withBackoff(
         () => fetchRemoteEventsPage(options, currentPageToken),
         {
           signal: config.signal,
@@ -448,9 +479,22 @@ const createGoogleSyncProvider = (config: GoogleSyncProviderConfig) => {
         },
       );
       remoteEvents.push(...page.items);
+      identityFilteredCount += page.identityFilteredCount;
+      invalidEventCount += page.invalidEventCount;
+      listedEventCount += page.listedEventCount;
       pageToken = page.nextPageToken;
     } while (pageToken);
 
+    Object.defineProperty(remoteEvents, "snapshotDiagnostics", {
+      enumerable: false,
+      value: {
+        acceptedEventCount: remoteEvents.length,
+        identityFilteredCount,
+        invalidEventCount,
+        isComplete: identityFilteredCount === 0 && invalidEventCount === 0,
+        listedEventCount,
+      },
+    });
     return remoteEvents;
   };
 

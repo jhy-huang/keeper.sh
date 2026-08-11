@@ -634,6 +634,64 @@ describe("syncCalendar", () => {
     expect(flushCalled).toBe(false);
   });
 
+  it("returns a non-destructive incomplete outcome for a partial snapshot missing a mapped identity", async () => {
+    const { syncCalendar } = await import("../../../src/core/sync-engine/index");
+    const localEvent = makeEvent("ev-1", new Date("2026-03-15T09:00:00Z"), new Date("2026-03-15T10:00:00Z"));
+    const mapping = {
+      ...makeMapping("map-1", localEvent.id, "remote-1"),
+      syncEventHash: createSyncEventContentHash(localEvent),
+    };
+    let deleteCalled = false;
+    let pushCalled = false;
+    let flushCalled = false;
+    const provider = makeProvider({
+      deleteEvents: () => {
+        deleteCalled = true;
+        return Promise.resolve([{ success: true }]);
+      },
+      pushEvents: () => {
+        pushCalled = true;
+        return Promise.resolve([{ remoteId: "remote-new", success: true }]);
+      },
+    });
+    const emittedEvents: Record<string, unknown>[] = [];
+
+    const result = await syncCalendar({
+      userId: "user-1",
+      calendarId: "dest-cal-1",
+      provider,
+      readState: () => Promise.resolve({
+        localEvents: [localEvent],
+        existingMappings: [mapping],
+        remoteEvents: [],
+        remoteSnapshotDiagnostics: {
+          acceptedEventCount: 0,
+          identityFilteredCount: 1,
+          invalidEventCount: 0,
+          isComplete: false,
+          listedEventCount: 1,
+        },
+      }),
+      isCurrent: () => Promise.resolve(true),
+      flush: () => {
+        flushCalled = true;
+        return Promise.resolve();
+      },
+      onSyncEvent: (event) => { emittedEvents.push(event); },
+    });
+
+    expect(result).toMatchObject({ added: 0, removed: 0 });
+    expect(deleteCalled).toBe(false);
+    expect(pushCalled).toBe(false);
+    expect(flushCalled).toBe(false);
+    expect(emittedEvents[0]).toMatchObject({
+      "snapshot.ambiguous": true,
+      "outcome": "incomplete",
+      "remote_snapshot.completeness": "partial",
+      "snapshot.missing_mapped_identity_count": 1,
+    });
+  });
+
   it("flushes a recurring mapping identity migration without remote writes", async () => {
     const { syncCalendar } = await import("../../../src/core/sync-engine/index");
     const occurrence = {

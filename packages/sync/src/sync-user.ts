@@ -16,6 +16,8 @@ import type {
   MaterializedSyncableEvent,
   RefreshLockStore,
   RemoteEvent,
+  RemoteEventList,
+  RemoteSnapshotDiagnostics,
   SyncProgressUpdate,
 } from "@keeper.sh/calendar";
 import {
@@ -153,12 +155,21 @@ const createDestinationReconciliationWideEventFields = (
 });
 
 const readDestinationReconciliationState = async (
-  readRemoteEvents: () => Promise<RemoteEvent[]>,
+  readRemoteEvents: () => Promise<RemoteEventList>,
   readLocalState: () => Promise<DestinationLocalState>,
-): Promise<DestinationLocalState & { remoteEvents: RemoteEvent[] }> => {
+): Promise<DestinationLocalState & {
+  remoteEvents: RemoteEvent[];
+  remoteSnapshotDiagnostics?: RemoteSnapshotDiagnostics;
+}> => {
   const remoteEvents = await readRemoteEvents();
   const localState = await readLocalState();
-  return { ...localState, remoteEvents };
+  return {
+    ...localState,
+    remoteEvents,
+    ...(remoteEvents.snapshotDiagnostics && {
+      remoteSnapshotDiagnostics: remoteEvents.snapshotDiagnostics,
+    }),
+  };
 };
 
 interface CalendarSyncCompletion {

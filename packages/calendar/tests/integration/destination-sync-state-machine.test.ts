@@ -13,6 +13,7 @@ import type {
   MaterializedSyncableEvent,
   PendingChanges,
   RemoteEvent,
+  RemoteEventList,
   SourceEvent,
   StoredSourceEventState,
 } from "../../src/index";
@@ -133,6 +134,7 @@ class InMemoryEventStateStore {
 class StatefulDestinationProvider implements CalendarSyncProvider {
   public readonly remoteEvents = new Map<string, MaterializedSyncableEvent>();
   public readonly nonKeeperRemoteIds = new Set<string>();
+  public listedRemoteEventCount: number | null = null;
   public readonly calls: {
     deletes: string[][];
     pushes: MaterializedSyncableEvent[][];
@@ -160,15 +162,31 @@ class StatefulDestinationProvider implements CalendarSyncProvider {
     return Promise.resolve(eventIds.map(() => ({ success: true })));
   };
 
-  public listRemoteEvents = (): Promise<RemoteEvent[]> => Promise.resolve(
-    [...this.remoteEvents.entries()].map(([uid, event]) => ({
+  public listRemoteEvents = (): Promise<RemoteEventList> => {
+    const remoteEvents: RemoteEventList = [...this.remoteEvents.entries()].map(([uid, event]) => ({
       deleteId: uid,
       endTime: event.endTime,
       isKeeperEvent: !this.nonKeeperRemoteIds.has(uid),
       startTime: event.startTime,
       uid,
-    })),
-  );
+    }));
+    if (this.listedRemoteEventCount === null) {
+      return Promise.resolve(remoteEvents);
+    }
+
+    const reducedRemoteEvents = remoteEvents.slice(0, this.listedRemoteEventCount);
+    Object.defineProperty(reducedRemoteEvents, "snapshotDiagnostics", {
+      enumerable: false,
+      value: {
+        acceptedEventCount: reducedRemoteEvents.length,
+        identityFilteredCount: 0,
+        invalidEventCount: 0,
+        isComplete: false,
+        listedEventCount: reducedRemoteEvents.length,
+      },
+    });
+    return Promise.resolve(reducedRemoteEvents);
+  };
 
   public pushEvents = (events: MaterializedSyncableEvent[]) => {
     this.calls.pushes.push(events.map((event) => ({ ...event })));
@@ -219,19 +237,33 @@ class InMemoryMappingStore {
     }
     return Promise.resolve();
   };
+
+  public markSourceEventsDeleted = (eventStateIds: string[]): void => {
+    const deletedIds = new Set(eventStateIds);
+    for (const [id, mapping] of this.mappings) {
+      if (mapping.eventStateId && deletedIds.has(mapping.eventStateId)) {
+        this.mappings.set(id, { ...mapping, eventStateId: null });
+      }
+    }
+  };
 }
 
-const ingest = async (
+const ingestEvents = async (
   store: InMemoryEventStateStore,
-  event: SourceEvent,
+  events: SourceEvent[],
 ): Promise<void> => {
   await ingestSource({
     calendarId: SOURCE_CALENDAR_ID,
-    fetchEvents: () => Promise.resolve({ events: [event] }),
+    fetchEvents: () => Promise.resolve({ events }),
     flush: store.flush,
     readExistingEvents: store.read,
   });
 };
+
+const ingest = (
+  store: InMemoryEventStateStore,
+  event: SourceEvent,
+): Promise<void> => ingestEvents(store, [event]);
 
 describe.each<ScenarioKind>([
   "ordinary event",
@@ -334,6 +366,180 @@ describe.each<ScenarioKind>([
     provider.resetCalls();
     await runSync();
     expect(provider.calls).toEqual({ deletes: [], pushes: [] });
+  });
+});
+
+it("retains a source-deleted mapping through failed delete and cleans it only after success", async () => {
+  const eventStates = new InMemoryEventStateStore();
+  const mappings = new InMemoryMappingStore();
+  const provider = new StatefulDestinationProvider();
+  const sourceEvent = makeSourceEvent(
+    "ordinary event",
+    new Date("2027-03-08T16:00:00.000Z"),
+    new Date("2027-03-08T17:00:00.000Z"),
+  );
+  const runSync = () => syncCalendar({
+    calendarId: DESTINATION_CALENDAR_ID,
+    flush: mappings.flush,
+    isCurrent: () => Promise.resolve(true),
+    provider,
+    readState: async () => ({
+      existingMappings: [...mappings.mappings.values()],
+      localEvents: eventStates.syncableEvents(),
+      remoteEvents: await provider.listRemoteEvents(),
+    }),
+    userId: "user-1",
+  });
+
+  await ingest(eventStates, sourceEvent);
+  await expect(runSync()).resolves.toMatchObject({ added: 1, removed: 0 });
+  const [eventStateId] = [...eventStates.rows.keys()];
+  const [mapping] = [...mappings.mappings.values()];
+  expect(eventStateId).toBeDefined();
+  expect(mapping).toBeDefined();
+  if (!eventStateId || !mapping) {
+    throw new Error("Expected a persisted source event and destination mapping");
+  }
+
+  await ingestEvents(eventStates, []);
+  mappings.markSourceEventsDeleted([eventStateId]);
+  expect(eventStates.syncableEvents()).toEqual([]);
+  expect(mappings.mappings.get(mapping.id)).toMatchObject({
+    eventStateId: null,
+    deleteIdentifier: mapping.deleteIdentifier,
+  });
+
+  provider.failNextDelete = true;
+  provider.resetCalls();
+  await expect(runSync()).resolves.toMatchObject({ added: 0, removed: 0, removeFailed: 1 });
+  expect(provider.calls.pushes).toEqual([]);
+  expect(mappings.mappings.get(mapping.id)).toMatchObject({ eventStateId: null });
+
+  provider.resetCalls();
+  await expect(runSync()).resolves.toMatchObject({ added: 0, removed: 1, removeFailed: 0 });
+  expect(provider.calls.pushes).toEqual([]);
+  expect(mappings.mappings.has(mapping.id)).toBe(false);
+  expect(provider.remoteEvents).toHaveLength(0);
+
+  provider.resetCalls();
+  await expect(runSync()).resolves.toMatchObject({ added: 0, removed: 0 });
+  expect(provider.calls).toEqual({ deletes: [], pushes: [] });
+});
+
+it("does not delete a retained source tombstone from an incomplete provider list", async () => {
+  const eventStates = new InMemoryEventStateStore();
+  const mappings = new InMemoryMappingStore();
+  const provider = new StatefulDestinationProvider();
+  const sourceEvent = makeSourceEvent(
+    "ordinary event",
+    new Date("2027-03-08T16:00:00.000Z"),
+    new Date("2027-03-08T17:00:00.000Z"),
+  );
+
+  await ingest(eventStates, sourceEvent);
+  await syncCalendar({
+    calendarId: DESTINATION_CALENDAR_ID,
+    flush: mappings.flush,
+    isCurrent: () => Promise.resolve(true),
+    provider,
+    readState: async () => ({
+      existingMappings: [...mappings.mappings.values()],
+      localEvents: eventStates.syncableEvents(),
+      remoteEvents: await provider.listRemoteEvents(),
+    }),
+    userId: "user-1",
+  });
+  const [eventStateId] = [...eventStates.rows.keys()];
+  const [mapping] = [...mappings.mappings.values()];
+  if (!eventStateId || !mapping) {
+    throw new Error("Expected a persisted source event and destination mapping");
+  }
+  await ingestEvents(eventStates, []);
+  mappings.markSourceEventsDeleted([eventStateId]);
+  provider.listedRemoteEventCount = 0;
+  provider.resetCalls();
+
+  const result = await syncCalendar({
+    calendarId: DESTINATION_CALENDAR_ID,
+    flush: mappings.flush,
+    isCurrent: () => Promise.resolve(true),
+    provider,
+    readState: async () => {
+      const remoteEvents = await provider.listRemoteEvents();
+      return {
+        existingMappings: [...mappings.mappings.values()],
+        localEvents: eventStates.syncableEvents(),
+        remoteEvents,
+        remoteSnapshotDiagnostics: remoteEvents.snapshotDiagnostics,
+      };
+    },
+    userId: "user-1",
+  });
+
+  expect(result).toMatchObject({ added: 0, removed: 0, removeFailed: 0 });
+  expect(provider.calls).toEqual({ deletes: [], pushes: [] });
+  expect(mappings.mappings.has(mapping.id)).toBe(true);
+});
+
+it("pauses reconciliation when an otherwise-valid destination list omits a mapped identity", async () => {
+  const eventStates = new InMemoryEventStateStore();
+  const mappings = new InMemoryMappingStore();
+  const provider = new StatefulDestinationProvider();
+  const flushes: PendingChanges[] = [];
+  const syncEvents: Record<string, unknown>[] = [];
+  const firstEvent = {
+    ...makeSourceEvent(
+      "ordinary event",
+      new Date("2027-03-08T16:00:00.000Z"),
+      new Date("2027-03-08T17:00:00.000Z"),
+    ),
+    sourceEventId: "provider-id-first",
+    uid: "series-uid-first",
+  };
+  const secondEvent = {
+    ...makeSourceEvent(
+      "ordinary event",
+      new Date("2027-03-09T16:00:00.000Z"),
+      new Date("2027-03-09T17:00:00.000Z"),
+    ),
+    sourceEventId: "provider-id-second",
+    uid: "series-uid-second",
+  };
+
+  const runSync = () => syncCalendar({
+    calendarId: DESTINATION_CALENDAR_ID,
+    flush: (changes) => {
+      flushes.push(changes);
+      return mappings.flush(changes);
+    },
+    isCurrent: () => Promise.resolve(true),
+    onSyncEvent: (event) => { syncEvents.push(event); },
+    provider,
+    readState: async () => ({
+      existingMappings: [...mappings.mappings.values()],
+      localEvents: eventStates.syncableEvents(),
+      remoteEvents: await provider.listRemoteEvents(),
+    }),
+    userId: "user-1",
+  });
+
+  await ingestEvents(eventStates, [firstEvent, secondEvent]);
+  expect(eventStates.syncableEvents()).toHaveLength(2);
+
+  await expect(runSync()).resolves.toMatchObject({ added: 2, removed: 0 });
+
+  flushes.length = 0;
+  provider.resetCalls();
+  provider.listedRemoteEventCount = 1;
+
+  await expect(runSync()).resolves.toMatchObject({ added: 0, removed: 0 });
+  expect(provider.calls).toEqual({ deletes: [], pushes: [] });
+  expect(flushes).toEqual([]);
+  expect(syncEvents.at(-1)).toMatchObject({
+    "outcome": "incomplete",
+    "snapshot.ambiguous": true,
+    "snapshot.incomplete": true,
+    "snapshot.missing_mapped_identity_count": 1,
   });
 });
 

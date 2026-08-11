@@ -200,9 +200,22 @@ describe("createGoogleSyncProvider", () => {
     const secondUrl = new URL(String(fetchMock.mock.calls[1]?.[0]));
     expect(firstUrl.searchParams.get("timeMin")).toBe(timeMin.toISOString());
     expect(secondUrl.searchParams.get("timeMin")).toBe(timeMin.toISOString());
+    expect(firstUrl.searchParams.get("fields")).toBe(
+      "nextPageToken,items(id,iCalUID,start(date,dateTime),end(date,dateTime),transparency,description,location,summary)",
+    );
+    expect(secondUrl.searchParams.get("fields")).toBe(
+      "nextPageToken,items(id,iCalUID,start(date,dateTime),end(date,dateTime),transparency,description,location,summary)",
+    );
     expect(firstUrl.searchParams.has("timeMax")).toBe(false);
     expect(secondUrl.searchParams.has("timeMax")).toBe(false);
     expect(secondUrl.searchParams.get("pageToken")).toBe("page-2");
+    expect(remoteEvents.snapshotDiagnostics).toEqual({
+      acceptedEventCount: 2,
+      identityFilteredCount: 0,
+      invalidEventCount: 0,
+      isComplete: true,
+      listedEventCount: 3,
+    });
     expect(acquire).toHaveBeenCalledTimes(2);
   });
 

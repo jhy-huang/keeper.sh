@@ -258,9 +258,10 @@ const eventMappingsTable = pgTable(
     deleteIdentifier: text(),
     destinationEventUid: text().notNull(),
     endTime: timestamp().notNull(),
+    // Retain the remote identity after source deletion.
+    // Destination reconciliation issues the explicit delete before cleanup.
     eventStateId: uuid()
-      .notNull()
-      .references(() => eventStatesTable.id, { onDelete: "cascade" }),
+      .references(() => eventStatesTable.id, { onDelete: "set null" }),
     id: uuid().notNull().primaryKey().defaultRandom(),
     syncEventId: text(),
     syncEventHash: text(),

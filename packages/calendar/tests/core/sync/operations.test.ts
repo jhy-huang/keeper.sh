@@ -12,6 +12,7 @@ import type { EventMapping } from "../../../src/core/events/mappings";
 import type {
   MaterializedSyncableEvent,
   RemoteEvent,
+  RemoteSnapshotDiagnostics,
 } from "../../../src/core/types";
 
 const createEventMapping = (overrides: Partial<EventMapping>): EventMapping => ({
@@ -58,6 +59,7 @@ const EMPTY_STALE_REASON_COUNTS = {
   remoteMissing: 0,
   remoteTimeChanged: 0,
 };
+const TEST_TIME_BOUNDARY = { syncWindowStart: new Date("2026-03-01T00:00:00.000Z") };
 
 describe("buildRemoveOperations", () => {
   it("does not remove mapped events from before the sync window", () => {
@@ -291,7 +293,7 @@ describe("computeSyncOperations", () => {
   });
 
 
-  it("replaces a mapped event when the remote copy is missing", () => {
+  it("does not replace a mapped event when the remote copy is absent without authority", () => {
     const event = createLocalEvent({});
     const mapping = createEventMapping({
       eventStateId: event.id,
@@ -300,18 +302,65 @@ describe("computeSyncOperations", () => {
 
     const result = computeSyncOperations([event], [mapping], []);
 
-    expect(result.staleMappingIds).toEqual([mapping.id]);
-    expect(result.staleReasonCounts).toEqual({
-      ...EMPTY_STALE_REASON_COUNTS,
-      remoteMissing: 1,
+    expect(result).toEqual({
+      mappingIdsToPrune: [],
+      mappingUpdates: [],
+      operations: [],
+      staleMappingIds: [],
+      staleReasonCounts: EMPTY_STALE_REASON_COUNTS,
     });
-    expect(result.operations).toEqual([{
-      deleteId: mapping.deleteIdentifier,
-      event,
-      staleMappingId: mapping.id,
-      type: "replace",
-      uid: mapping.destinationEventUid,
-    }]);
+  });
+
+  it("does not produce destructive operations when a partial snapshot omits a mapped identity", () => {
+    const event = createLocalEvent({});
+    const mapping = createEventMapping({
+      eventStateId: event.id,
+      syncEventHash: createSyncEventContentHash(event),
+    });
+    const partialSnapshot: RemoteSnapshotDiagnostics = {
+      acceptedEventCount: 0,
+      identityFilteredCount: 1,
+      invalidEventCount: 0,
+      isComplete: false,
+      listedEventCount: 1,
+    };
+
+    expect(computeSyncOperations(
+      [event],
+      [mapping],
+      [],
+      TEST_TIME_BOUNDARY,
+      partialSnapshot,
+    )).toEqual({
+      mappingUpdates: [],
+      mappingIdsToPrune: [],
+      operations: [],
+      staleMappingIds: [],
+      staleReasonCounts: EMPTY_STALE_REASON_COUNTS,
+    });
+  });
+
+  it("does not treat a complete list as authority for a missing mapped identity", () => {
+    const event = createLocalEvent({});
+    const mapping = createEventMapping({
+      eventStateId: event.id,
+      syncEventHash: createSyncEventContentHash(event),
+    });
+    const completeSnapshot: RemoteSnapshotDiagnostics = {
+      acceptedEventCount: 0,
+      identityFilteredCount: 0,
+      invalidEventCount: 0,
+      isComplete: true,
+      listedEventCount: 0,
+    };
+
+    expect(computeSyncOperations(
+      [event],
+      [mapping],
+      [],
+      TEST_TIME_BOUNDARY,
+      completeSnapshot,
+    ).operations).toEqual([]);
   });
 
   it("recreates a mapped event when the same event ID moves", () => {

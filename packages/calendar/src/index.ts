@@ -188,6 +188,8 @@ export type {
   DeleteResult,
   SyncResult,
   RemoteEvent,
+  RemoteEventList,
+  RemoteSnapshotDiagnostics,
   EventAvailability,
   ProviderConfig,
   OAuthProviderConfig,
